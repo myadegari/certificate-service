@@ -31,7 +31,10 @@ class Settings(BaseSettings):
     redis_port: int = 6379
     redis_password: str = ""
 
-    # --- MongoDB (shared with the Next.js app) ---
+    # --- Shared database (with the Next.js app) ---
+    # Set sqlite_path to the app's SQLite file (demo stack: /data/app.db, mounted
+    # in both containers). Leave it empty to use MongoDB instead (dev stack).
+    sqlite_path: str = ""
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_db_name: str = "certification"
 

@@ -10,7 +10,7 @@ from redis import asyncio as aioredis
 from api.endpoints.certificates import router as certificates_router
 from core.config import settings
 from core.storage import (
-    bulk_sync_redis_to_mongo,
+    bulk_sync_redis_to_db,
     get_job_status_from_db,
     s3_client,
 )
@@ -27,10 +27,10 @@ async def lifespan(app: FastAPI):
     # container that actually writes tmp/ and temp_certificates/.
     scheduler = AsyncIOScheduler()
     scheduler.add_job(
-        bulk_sync_redis_to_mongo,
+        bulk_sync_redis_to_db,
         IntervalTrigger(hours=24),
         args=[app.state.redis],
-        id="sync_redis_to_mongo",
+        id="sync_redis_to_db",
         replace_existing=True,
     )
     scheduler.start()
@@ -65,7 +65,7 @@ app.include_router(certificates_router, prefix="/certificates", tags=["certifica
 
 @app.get("/certificates/status/{job_id}")
 async def get_status(job_id: str):
-    """Current status of a generation job (MongoDB first, then Redis)."""
+    """Current status of a generation job (database first, then Redis)."""
     status_data = await get_job_status_from_db(job_id)
     if not status_data:
         try:

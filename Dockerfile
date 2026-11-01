@@ -40,8 +40,8 @@ COPY assets/ ./assets/
 COPY templates/ ./templates/
 
 RUN useradd -m appuser && \
-    mkdir -p tmp temp_certificates && \
-    chown -R appuser:appuser /app
+    mkdir -p tmp temp_certificates /data && \
+    chown -R appuser:appuser /app /data
 USER appuser
 
 EXPOSE 8000

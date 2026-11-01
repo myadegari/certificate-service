@@ -1,37 +1,89 @@
-"""Object storage (Alarik / S3) + MongoDB persistence.
+"""Object storage (Alarik / S3) + shared database persistence.
 
-Both the Next.js app and this service share:
-  - the same S3-compatible endpoint and buckets (``certificate``),
-  - the same MongoDB ``certification`` database
-    (``files`` and ``job_statuses`` collections).
+Both the Next.js app and this service share one database:
 
-The document shape written to ``files`` must stay compatible with the
-app's ``models/File.js`` schema (bucket/objectName are read by the
-public /api/verify/[id] route).
+  - ``SQLITE_PATH`` set: the single SQLite file the app migrates and writes
+    (``files``) and the worker updates (``job_statuses``). Two processes, one
+    host, WAL + busy_timeout (docs/sqlite-migration.md §10).
+  - ``SQLITE_PATH`` empty: the MongoDB ``certification`` database, exactly as
+    before, so the dev stack keeps working without a shared volume.
+
+The ``files`` row shape must stay compatible with the app's ``models/File.js``
+schema (bucket/objectName are read by the public /api/verify/[id] route).
 """
 
 import asyncio
 import functools
 import json
+import secrets
+import sqlite3
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
-from bson import ObjectId
-from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import UpdateOne
 
 from core.config import settings
 
-# --- MongoDB ---
-mongo_client = AsyncIOMotorClient(settings.mongodb_uri)
-db = mongo_client[settings.mongodb_db_name]
-files_collection = db["files"]
-job_statuses_collection = db["job_statuses"]
+PRESIGN_EXPIRY_HOURS = 24
+FILE_URL_EXPIRY = timedelta(days=7)
 
-# --- S3 (Alarik) ---
+_ensured_buckets: set[str] = set()
+
+
+def using_sqlite() -> bool:
+    """True when this deployment shares the app's SQLite file."""
+    return bool(settings.sqlite_path.strip())
+
+
+# --- MongoDB backend (dev stack) -------------------------------------------
+if not using_sqlite():
+    from bson import ObjectId
+    from motor.motor_asyncio import AsyncIOMotorClient
+
+    mongo_client = AsyncIOMotorClient(settings.mongodb_uri)
+    db = mongo_client[settings.mongodb_db_name]
+    files_collection = db["files"]
+    job_statuses_collection = db["job_statuses"]
+
+
+# --- SQLite backend (demo stack) -------------------------------------------
+# The app owns the schema (lib/db/migrations); this side only reads/writes the
+# rows it shares, and never migrates.
+def _sqlite_path() -> str:
+    return settings.sqlite_path
+
+
+def _open_sqlite() -> sqlite3.Connection:
+    path = _sqlite_path()
+    if not Path(path).exists():
+        raise FileNotFoundError(
+            f"SQLite database {path} does not exist yet; the app must create it first"
+        )
+    conn = sqlite3.connect(path, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
+def _sqlite_call(fn, *args):
+    conn = _open_sqlite()
+    try:
+        result = fn(conn, *args)
+        conn.commit()
+        return result
+    finally:
+        conn.close()
+
+
+def _new_id() -> str:
+    """Same shape as the app's newId(): 4-byte seconds + 16 random hex."""
+    return f"{int(time.time()):08x}" + secrets.token_hex(8)
+
+
+# --- S3 (Alarik) -----------------------------------------------------------
 s3_client = boto3.client(
     "s3",
     endpoint_url=settings.storage_endpoint,
@@ -40,11 +92,6 @@ s3_client = boto3.client(
     aws_secret_access_key=settings.storage_secret_key,
     config=BotoConfig(s3={"addressing_style": "path"}),
 )
-
-PRESIGN_EXPIRY_HOURS = 24
-FILE_URL_EXPIRY = timedelta(days=7)
-
-_ensured_buckets: set[str] = set()
 
 
 def _to_public_url(url: str) -> str:
@@ -94,31 +141,99 @@ def _get_object_bytes(bucket: str, object_name: str) -> bytes | None:
         return None
 
 
+def _file_row(conn, file_id: str):
+    return conn.execute(
+        'SELECT "bucket", "objectName" FROM files WHERE id = ?', (file_id,)
+    ).fetchone()
+
+
 async def get_file_bytes(file_id: str) -> bytes | None:
-    """Resolve a MongoDB File _id to its raw bytes for server-side use.
+    """Resolve a File id to its raw bytes for server-side use.
 
     Reads the object straight from storage via the internal endpoint (no
     presigned URL / public-host rewrite), so the worker can always reach it.
     boto3 is synchronous, so the call runs in a thread executor.
     """
-    if not file_id or not ObjectId.is_valid(file_id):
+    if not file_id:
         print(f"Invalid file id: {file_id}")
         return None
-    try:
-        file_doc = await files_collection.find_one({"_id": ObjectId(file_id)})
-    except Exception as e:  # noqa: BLE001
-        print(f"Error looking up file {file_id}: {e}")
-        return None
-    if not file_doc:
-        print(f"File {file_id} not found in MongoDB")
-        return None
-    bucket = file_doc.get("bucket")
-    object_name = file_doc.get("objectName")
+
+    loop = asyncio.get_running_loop()
+
+    if using_sqlite():
+        try:
+            row = await loop.run_in_executor(None, _sqlite_call, _file_row, file_id)
+        except Exception as e:  # noqa: BLE001
+            print(f"Error looking up file {file_id}: {e}")
+            return None
+        if row is None:
+            print(f"File {file_id} not found in SQLite")
+            return None
+        bucket, object_name = row["bucket"], row["objectName"]
+    else:
+        if not ObjectId.is_valid(file_id):
+            print(f"Invalid file id: {file_id}")
+            return None
+        try:
+            file_doc = await files_collection.find_one({"_id": ObjectId(file_id)})
+        except Exception as e:  # noqa: BLE001
+            print(f"Error looking up file {file_id}: {e}")
+            return None
+        if not file_doc:
+            print(f"File {file_id} not found in MongoDB")
+            return None
+        bucket = file_doc.get("bucket")
+        object_name = file_doc.get("objectName")
+
     if not bucket or not object_name:
         print(f"File {file_id} missing bucket/objectName")
         return None
-    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _get_object_bytes, bucket, object_name)
+
+
+def _save_pdf_row_sqlite(record: dict, job_id: str) -> str:
+    """Upsert the File row keyed on (metadata.job_id, bucket)."""
+
+    def run(conn):
+        existing = conn.execute(
+            "SELECT id FROM files WHERE json_extract(metadata, '$.job_id') = ? AND bucket = ?",
+            (job_id, record["bucket"]),
+        ).fetchone()
+        now = int(time.time() * 1000)
+        payload = (
+            record["userId"],
+            record["courseId"],
+            record["bucket"],
+            record["objectName"],
+            record["originalName"],
+            record["mimeType"],
+            record["size"],
+            record["presignedUrl"],
+            record["expiresAt"],
+            record["uploadedAt"],
+            json.dumps(record["metadata"], ensure_ascii=False),
+        )
+        if existing:
+            conn.execute(
+                'UPDATE files SET "userId" = ?, "courseId" = ?, "bucket" = ?, '
+                '"objectName" = ?, "originalName" = ?, "mimeType" = ?, "size" = ?, '
+                '"presignedUrl" = ?, "expiresAt" = ?, "uploadedAt" = ?, "metadata" = ?, '
+                '"updatedAt" = ? WHERE id = ?',
+                (*payload, now, existing["id"]),
+            )
+            return existing["id"]
+
+        file_id = _new_id()
+        conn.execute(
+            'INSERT INTO files (id, "userId", "courseId", "bucket", "objectName", '
+            '"originalName", "title", "alt", "mimeType", "size", "presignedUrl", '
+            '"expiresAt", "uploadedAt", "metadata", "createdAt", "updatedAt", "__v") '
+            "VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (file_id, *payload, now, now),
+        )
+        return file_id
+
+    return _sqlite_call(run)
 
 
 async def upload_pdf_to_storage_and_save_to_db(
@@ -129,9 +244,9 @@ async def upload_pdf_to_storage_and_save_to_db(
     user_id: str,
     course_id: str | None = None,
 ) -> str | None:
-    """Upload a generated PDF to Alarik and register it in MongoDB.
+    """Upload a generated PDF to Alarik and register it in the shared database.
 
-    Returns the MongoDB File ``_id`` (as string) or None on failure.
+    Returns the File id (as string) or None on failure.
     """
     try:
         if job_type == "certificate":
@@ -155,34 +270,51 @@ async def upload_pdf_to_storage_and_save_to_db(
             ),
         )
 
-        file_record = {
-            "userId": _as_object_id(user_id),
-            "courseId": _as_object_id(course_id),
+        record = {
             "bucket": bucket,
             "objectName": object_name,
             "originalName": Path(pdf_path).name,
             "mimeType": "application/pdf",
             "size": Path(pdf_path).stat().st_size,
             "presignedUrl": _presigned_get_url(bucket, object_name, FILE_URL_EXPIRY),
-            "expiresAt": datetime.now(tz=UTC) + FILE_URL_EXPIRY,
-            "uploadedAt": datetime.now(tz=UTC),
             "metadata": {"job_id": job_id, "type": job_type},
         }
-        # Upsert keyed on the job id so a redelivered/retried job replaces its
-        # record instead of creating a duplicate certificate File row.
-        result = await files_collection.update_one(
-            {"metadata.job_id": job_id, "bucket": bucket},
-            {"$set": file_record},
-            upsert=True,
-        )
-        if result.upserted_id:
-            file_id = str(result.upserted_id)
+        expires_at = datetime.now(tz=UTC) + FILE_URL_EXPIRY
+        uploaded_at = datetime.now(tz=UTC)
+
+        if using_sqlite():
+            row = {
+                **record,
+                "userId": user_id,
+                "courseId": course_id,
+                "expiresAt": int(expires_at.timestamp() * 1000),
+                "uploadedAt": int(uploaded_at.timestamp() * 1000),
+            }
+            file_id = await loop.run_in_executor(None, _save_pdf_row_sqlite, row, job_id)
         else:
-            existing = await files_collection.find_one(
-                {"metadata.job_id": job_id, "bucket": bucket}, {"_id": 1}
+            file_record = {
+                **record,
+                "userId": _as_object_id(user_id),
+                "courseId": _as_object_id(course_id),
+                "expiresAt": expires_at,
+                "uploadedAt": uploaded_at,
+            }
+            # Upsert keyed on the job id so a redelivered/retried job replaces
+            # its record instead of creating a duplicate certificate File row.
+            result = await files_collection.update_one(
+                {"metadata.job_id": job_id, "bucket": bucket},
+                {"$set": file_record},
+                upsert=True,
             )
-            file_id = str(existing["_id"]) if existing else None
-        print(f"PDF uploaded to storage and saved to MongoDB with ID: {file_id}")
+            if result.upserted_id:
+                file_id = str(result.upserted_id)
+            else:
+                existing = await files_collection.find_one(
+                    {"metadata.job_id": job_id, "bucket": bucket}, {"_id": 1}
+                )
+                file_id = str(existing["_id"]) if existing else None
+
+        print(f"PDF uploaded to storage and saved to the database with ID: {file_id}")
         return file_id
     except Exception as e:  # noqa: BLE001
         print(f"Failed to upload/save PDF for job {job_id}: {e}")
@@ -190,23 +322,68 @@ async def upload_pdf_to_storage_and_save_to_db(
 
 
 # --- Job status persistence ---
-async def upsert_job_status_in_db(job_id: str, status_data: dict) -> None:
-    try:
-        await job_statuses_collection.update_one(
-            {"job_id": job_id},
-            {
-                "$set": status_data,
-                "$setOnInsert": {"createdAt": datetime.now(tz=UTC)},
-            },
-            upsert=True,
+def _upsert_job_status_sqlite(job_id: str, status: str, payload: str) -> None:
+    def run(conn):
+        now = int(time.time() * 1000)
+        conn.execute(
+            "INSERT INTO job_statuses (job_id, status, payload, createdAt, updatedAt) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(job_id) DO UPDATE SET status = excluded.status, "
+            "payload = excluded.payload, updatedAt = excluded.updatedAt",
+            (job_id, status, payload, now, now),
         )
-        print(f"Upserted status for job {job_id} to MongoDB: {status_data['status']}")
+
+    _sqlite_call(run)
+
+
+async def upsert_job_status_in_db(job_id: str, status_data: dict) -> None:
+    status = str(status_data.get("status") or "pending")
+    try:
+        if using_sqlite():
+            payload = {k: v for k, v in status_data.items() if k != "status"}
+            await asyncio.get_running_loop().run_in_executor(
+                None,
+                _upsert_job_status_sqlite,
+                job_id,
+                status,
+                json.dumps(payload, ensure_ascii=False, default=str),
+            )
+        else:
+            await job_statuses_collection.update_one(
+                {"job_id": job_id},
+                {
+                    "$set": status_data,
+                    "$setOnInsert": {"createdAt": datetime.now(tz=UTC)},
+                },
+                upsert=True,
+            )
+        print(f"Upserted status for job {job_id} to the database: {status}")
     except Exception as e:  # noqa: BLE001
         print(f"Error upserting job status for {job_id}: {e}")
 
 
+def _read_job_status_sqlite(job_id: str) -> dict | None:
+    def run(conn):
+        return conn.execute(
+            "SELECT status, payload FROM job_statuses WHERE job_id = ?", (job_id,)
+        ).fetchone()
+
+    row = _sqlite_call(run)
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    return {**payload, "status": row["status"]}
+
+
 async def get_job_status_from_db(job_id: str) -> dict | None:
     try:
+        if using_sqlite():
+            return await asyncio.get_running_loop().run_in_executor(
+                None, _read_job_status_sqlite, job_id
+            )
         status_doc = await job_statuses_collection.find_one({"job_id": job_id})
         if status_doc:
             status_doc.pop("_id", None)
@@ -216,11 +393,11 @@ async def get_job_status_from_db(job_id: str) -> dict | None:
         return None
 
 
-async def bulk_sync_redis_to_mongo(redis_client) -> int:
-    """Scan Redis for job statuses and bulk-upsert them into MongoDB."""
+async def bulk_sync_redis_to_db(redis_client) -> int:
+    """Scan Redis for job statuses and bulk-upsert them into the database."""
     updated_count = 0
     try:
-        print("Starting periodic Redis to MongoDB sync...")
+        print("Starting periodic Redis to database sync...")
         cursor = "0"
         while True:
             cursor, keys = await redis_client.scan(
@@ -228,30 +405,21 @@ async def bulk_sync_redis_to_mongo(redis_client) -> int:
             )
             if keys:
                 statuses = await redis_client.mget(keys)
-                operations = []
                 for key, status_json in zip(keys, statuses, strict=True):
                     if not status_json:
                         continue
                     job_id = key.split(":")[-1]
-                    operations.append(
-                        UpdateOne(
-                            {"job_id": job_id},
-                            {
-                                "$set": json.loads(status_json),
-                                "$setOnInsert": {
-                                    "createdAt": datetime.now(tz=UTC)
-                                },
-                            },
-                            upsert=True,
-                        )
-                    )
-                if operations:
-                    result = await job_statuses_collection.bulk_write(operations)
-                    updated_count += result.upserted_count + result.modified_count
+                    await upsert_job_status_in_db(job_id, json.loads(status_json))
+                    updated_count += 1
             if cursor == 0:
                 break
         print(f"Sync complete. Synced {updated_count} job statuses.")
         return updated_count
     except Exception as e:  # noqa: BLE001
-        print(f"Error during Redis to MongoDB sync: {e}")
+        print(f"Error during Redis to database sync: {e}")
         return 0
+
+
+# Backwards-compatible alias: the Mongo-only name is referenced by older
+# deployments' entrypoints.
+bulk_sync_redis_to_mongo = bulk_sync_redis_to_db
