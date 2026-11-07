@@ -143,9 +143,10 @@ async def render_certificate_endpoint(
 ):
     """Synchronously render a certificate PDF from its stored snapshot.
 
-    Fills the template, converts via LibreOffice, returns the PDF bytes, and
-    deletes the temp artifacts. Nothing is uploaded to storage and no webhook
-    fires — the caller (the Next.js app) streams these bytes to the browser.
+    Fills the template, converts it with DeckCraft (services/converter.py),
+    returns the PDF bytes, and deletes the temp artifacts. Nothing is
+    uploaded to storage and no webhook fires — the caller (the Next.js app)
+    streams these bytes to the browser.
     """
     require_internal_token(x_internal_token)
     _cert_id, job_data = build_job_data(request)

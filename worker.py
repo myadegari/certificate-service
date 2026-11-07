@@ -22,7 +22,7 @@ from services.pipeline import build_pdf
 redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
 
 # In-worker retries for potentially transient failures (storage blips,
-# LibreOffice hiccups). Permanent errors (bad payloads) never retry.
+# renderer hiccups). Permanent errors (bad payloads) never retry.
 MAX_JOB_ATTEMPTS = 3
 
 # Dead-letter plumbing: failures are published here for forensics instead of

@@ -1,4 +1,4 @@
-"""Characterization tests for the worker's error classification.
+﻿"""Characterization tests for the worker's error classification.
 
 Pins the transient-vs-permanent split that governs the retry loop and the
 dead-letter path, ahead of the pipeline extraction.
@@ -108,7 +108,7 @@ class TestTransientErrorsRetry:
 
         async def failing_run_job(job_id, data, job_type):
             attempts.append(1)
-            raise RuntimeError("LibreOffice hiccup")
+            raise RuntimeError("render hiccup")
 
         async def fake_sleep(delay):
             delays.append(delay)
@@ -124,7 +124,7 @@ class TestTransientErrorsRetry:
         assert delays == [5, 10]
         assert no_side_effects[-1]["status"] == "failed"
         assert "3 attempt(s)" in no_side_effects[-1]["error"]
-        assert "LibreOffice hiccup" in no_side_effects[-1]["error"]
+        assert "render hiccup" in no_side_effects[-1]["error"]
         assert message.acked is True
 
     def test_transient_then_success_recover(self, no_side_effects, monkeypatch):

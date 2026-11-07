@@ -1,7 +1,7 @@
-"""Tests for the shared generation pipeline (services/pipeline.py).
+﻿"""Tests for the shared generation pipeline (services/pipeline.py).
 
 `generate_certificate` and `convert_to_pdf` are mocked: they need real
-templates and a LibreOffice install. What is pinned here is the skeleton —
+templates and a DeckCraft install. What is pinned here is the skeleton â€”
 image resolution handed to the fill step, the fill output handed to the
 converter, and the converter output returned.
 """
@@ -45,7 +45,7 @@ def make_job_data(tmp_path):
     return {
         "template_path": "templates/certificate_template.pptx",
         "output_dir": str(tmp_path / "out"),
-        "text_data": {"unique": "u1", "name": "نام"},
+        "text_data": {"unique": "u1", "name": "Ù†Ø§Ù…"},
         "image_data": {"logo": "file-1", "photo": "", "logo2": "file-2"},
         "qr_data": {"url": "https://verify.example/c/1"},
     }

@@ -220,3 +220,5 @@ __marimo__/
 temp_certificates/
 tmp/
 assets/n-image.png.bak
+# DeckCraft CLI binary (downloaded from GitHub releases for the Docker build)
+deckcraft-*.tar.gz

@@ -55,8 +55,9 @@ class Settings(BaseSettings):
     webhook_secret: str = ""
 
     # --- PDF conversion ---
-    # Path to the LibreOffice binary (soffice). Auto-detected when empty.
-    libreoffice_path: str = ""
+    # Path to the DeckCraft CLI (the only renderer). Auto-detected from PATH
+    # when empty.
+    deckcraft_path: str = ""
 
     # --- HTTP ---
     cors_allow_origins: str = "*"
