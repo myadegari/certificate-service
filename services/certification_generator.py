@@ -115,7 +115,7 @@ async def generate_certificate(
         add_qr_to_placeholder(slide, qr_data, settings.tmp_dir)
     # Set PDF metadata title and subject so the generated PDF carries
     # human-readable values instead of the default "PowerPoint Presentation".
-    prs.core_properties.title = str(text_data.get("courseTitle", "گواهی شرکت درcurso"))
+    prs.core_properties.title = str(text_data.get("courseTitle", "گواهی شرکت در دوره"))
     prs.core_properties.subject = str(text_data.get("issuedBy", "سامانه گواه‑يار- آکادمی مهیاد"))
     for shape in slide.shapes:
         replace_placeholder_preserve_style(shape, text_data)
