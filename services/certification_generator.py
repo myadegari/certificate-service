@@ -31,7 +31,7 @@ def add_qr_to_placeholder(slide, qr_data, qr_output_dir):
     for shape in slide.shapes:
         if not shape.has_text_frame:
             continue
-        image_placeholders = re.findall(r"{{qr:(.*?)}}", shape.text)
+        image_placeholders = re.findall(r"{{\"qr:(.*?)}}\", shape.text)
         for img_key in image_placeholders:
             if img_key in qr_data:
                 data = qr_data[img_key]
@@ -60,7 +60,7 @@ def replace_placeholder_preserve_style(shape, data):
 
 
 def _fit_box(img_path, left, top, width, height):
-    """Scale an image to fit inside the placeholder box preserving its native
+    """Scale an image to fit inside the placeholder box preserving the native
     aspect ratio, centered. Falls back to the raw box (old forced behavior) if
     the image can't be read or has a zero size."""
     try:
@@ -88,7 +88,7 @@ def add_image_to_placeholder(slide, image_data):
     for shape in slide.shapes:
         if not shape.has_text_frame:
             continue
-        image_placeholders = re.findall(r"{{image:(.*?)}}", shape.text)
+        image_placeholders = re.findall(r"{{\"image:(.*?)}}\", shape.text)
         for img_key in image_placeholders:
             if img_key in image_data:
                 img_path = image_data[img_key]
@@ -113,6 +113,10 @@ async def generate_certificate(
         add_image_to_placeholder(slide, image_data)
     if qr_data:
         add_qr_to_placeholder(slide, qr_data, settings.tmp_dir)
+    # Set PDF metadata title and subject so the generated PDF carries
+    # human-readable values instead of the default "PowerPoint Presentation".
+    prs.core_properties.title = str(text_data.get("courseTitle", "گواهی شرکت درcurso"))
+    prs.core_properties.subject = str(text_data.get("issuedBy", "سامانه گواه‑يار- آکادمی مهیاد"))
     for shape in slide.shapes:
         replace_placeholder_preserve_style(shape, text_data)
     output_filename = (
