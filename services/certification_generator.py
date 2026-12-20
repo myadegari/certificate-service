@@ -31,7 +31,7 @@ def add_qr_to_placeholder(slide, qr_data, qr_output_dir):
     for shape in slide.shapes:
         if not shape.has_text_frame:
             continue
-        image_placeholders = re.findall(r"{{\"qr:(.*?)}}\", shape.text)
+        image_placeholders = re.findall(r"{{qr:(.*?)}}", shape.text)
         for img_key in image_placeholders:
             if img_key in qr_data:
                 data = qr_data[img_key]
@@ -88,7 +88,7 @@ def add_image_to_placeholder(slide, image_data):
     for shape in slide.shapes:
         if not shape.has_text_frame:
             continue
-        image_placeholders = re.findall(r"{{\"image:(.*?)}}\", shape.text)
+        image_placeholders = re.findall(r"{{image:(.*?)}}", shape.text)
         for img_key in image_placeholders:
             if img_key in image_data:
                 img_path = image_data[img_key]
